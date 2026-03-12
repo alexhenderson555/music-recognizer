@@ -1,0 +1,16 @@
+# Основные зависимости для распознавания музыки
+# НЕ требует Rust/Cargo!
+soundcard>=0.4.0         # Захват системного аудио (loopback)
+pyaudiowpatch            # WASAPI loopback (Windows)
+numpy>=1.21.0            # Обработка аудио данных
+requests>=2.28.0         # HTTP запросы к API
+openpyxl>=3.1.0          # Работа с Excel файлами
+pydub                    # Конвертация аудио для Shazam API
+ShazamAPI                # Распознавание через Shazam (бесплатно)
+
+# GUI и системный трей
+pystray>=0.19.0          # Иконка в системном трее
+Pillow>=9.0.0            # Работа с изображениями для иконки
+
+# Windows уведомления (опционально)
+win10toast-click>=0.1.2  # Toast уведомления с поддержкой клика
