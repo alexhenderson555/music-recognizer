@@ -7,6 +7,8 @@ requests>=2.28.0         # HTTP запросы к API
 openpyxl>=3.1.0          # Работа с Excel файлами
 pydub                    # Конвертация аудио для Shazam API
 ShazamAPI                # Распознавание через Shazam (бесплатно)
+imageio-ffmpeg           # Встроенный ffmpeg для pydub (если в системе нет ffmpeg)
+setuptools<81            # Нужен pkg_resources для win10toast/win10toast-click
 
 # GUI и системный трей
 pystray>=0.19.0          # Иконка в системном трее
@@ -14,3 +16,7 @@ Pillow>=9.0.0            # Работа с изображениями для и�
 
 # Windows уведомления (опционально)
 win10toast-click>=0.1.2  # Toast уведомления с поддержкой клика
+
+# Опционально: Last.fm scrobble, глобальная горячая клавиша
+pylast>=5.2.0
+pynput>=1.7.6

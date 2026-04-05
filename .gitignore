@@ -1,4 +1,5 @@
 venv/
+venv_314/
 __pycache__/
 *.pyc
 *.log
@@ -8,6 +9,8 @@ api_token.txt
 dist/
 build/
 settings.json
+runtime_state.json
+app_state.json
 ffmpeg/
 ffmpeg.zip
 *.db

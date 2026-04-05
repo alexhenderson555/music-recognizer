@@ -1,0 +1,13 @@
+{
+  "interval": 20,
+  "interval_same_track": 45,
+  "start_minimized": true,
+  "loopback_device": null,
+  "audd_token": "",
+  "audd_daily_limit": 100,
+  "lastfm_api_key": "",
+  "lastfm_api_secret": "",
+  "lastfm_session_key": "",
+  "hotkey_enabled": false,
+  "hotkey": "<ctrl>+<alt>+r"
+}

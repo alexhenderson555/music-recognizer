@@ -30,7 +30,11 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
-### 3. Проверка установки
+### 3. Настройки (опционально)
+
+Скопируйте **`settings.example.json`** в **`settings.json`** и при необходимости укажите токены (AudD, Last.fm). Файл **`settings.json`** в репозиторий не кладите — он в `.gitignore`.
+
+### 4. Проверка установки
 
 ```powershell
 python -c "import soundcard; print('soundcard OK')"
