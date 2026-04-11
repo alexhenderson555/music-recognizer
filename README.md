@@ -19,7 +19,7 @@
 ### 1. Создайте виртуальное окружение (рекомендуется)
 
 ```powershell
-cd C:\Users\Alex\Cursor\music_recognizer
+cd music_recognizer
 python -m venv venv
 .\venv\Scripts\Activate.ps1
 ```
