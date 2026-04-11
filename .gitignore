@@ -15,3 +15,4 @@ ffmpeg/
 ffmpeg.zip
 *.db
 *.xlsx
+.cover_cache/

@@ -92,7 +92,31 @@ logger = logging.getLogger(__name__)
 events_logger = logging.getLogger("recognizer.events")
 
 
+class CaptureAborted(Exception):
+    """Захват прерван (Стоп / закрытие) — не считать ошибкой API."""
+
+
+
+def _ensure_settings_from_example():
+    """If settings.json is missing, copy settings.example.json (first run)."""
+    path = os.path.join(_BASE_DIR, "settings.json")
+    example = os.path.join(_BASE_DIR, "settings.example.json")
+    if os.path.isfile(path) or not os.path.isfile(example):
+        return
+    try:
+        shutil.copyfile(example, path)
+        logger.info("Created settings.json from settings.example.json")
+    except Exception as e:
+        logger.warning("Could not create settings.json from example: %s", e)
+
+
+def ensure_settings_file_exists():
+    """Public hook for GUI/tray: create settings.json from example when missing."""
+    _ensure_settings_from_example()
+
+
 def _load_settings_dict():
+    _ensure_settings_from_example()
     path = os.path.join(_BASE_DIR, "settings.json")
     try:
         if os.path.isfile(path):
@@ -195,6 +219,14 @@ def try_lastfm_scrobble(track_info, settings):
         )
     except Exception as e:
         logger.warning("Last.fm scrobble failed: %s", e)
+
+
+def try_lastfm_scrobble_async(track_info, settings):
+    """Scrobble в отдельном потоке — не задерживает цикл распознавания."""
+    threading.Thread(
+        target=lambda: try_lastfm_scrobble(track_info, settings),
+        daemon=True,
+    ).start()
 
 
 def compute_track_dedupe_key(title, artist):
@@ -374,8 +406,8 @@ class AudioCapture:
                 continue
         return False
     
-    def capture_audio(self, duration_seconds=6):
-        """Захватывает аудио заданной длительности"""
+    def capture_audio(self, duration_seconds=6, abort_event=None):
+        """Захватывает аудио заданной длительности. abort_event — прервать между чанками."""
         if not self._loopback_device:
             self._init_pyaudio()
             if not self._loopback_device:
@@ -389,45 +421,62 @@ class AudioCapture:
             channels = 2
         
         chunk_size = 1024
+        num_chunks = int(device_rate * duration_seconds / chunk_size)
         frames = []
-        stream = None
-        
-        try:
-            stream = self.p.open(
-                format=pyaudio.paInt16,
-                channels=channels,
-                rate=device_rate,
-                input=True,
-                input_device_index=device_index,
-                frames_per_buffer=chunk_size
-            )
-            
-            num_chunks = int(device_rate * duration_seconds / chunk_size)
-            for _ in range(num_chunks):
-                try:
-                    data = stream.read(chunk_size, exception_on_overflow=False)
-                    frames.append(data)
-                except Exception as e:
-                    logger.warning(f"Read error: {e}")
-                    break
-                    
-        except Exception as e:
-            logger.error(f"Stream error: {e}")
-            # Переинициализируем PyAudio
-            self._init_pyaudio()
-            raise
-            
-        finally:
-            if stream:
-                try:
-                    stream.stop_stream()
-                except:
-                    pass
-                try:
-                    stream.close()
-                except:
-                    pass
-        
+
+        for attempt in range(2):
+            stream = None
+            try:
+                if abort_event is not None and abort_event.is_set():
+                    raise CaptureAborted()
+                stream = self.p.open(
+                    format=pyaudio.paInt16,
+                    channels=channels,
+                    rate=device_rate,
+                    input=True,
+                    input_device_index=device_index,
+                    frames_per_buffer=chunk_size,
+                )
+                frames = []
+                for _ in range(num_chunks):
+                    if abort_event is not None and abort_event.is_set():
+                        raise CaptureAborted()
+                    try:
+                        data = stream.read(chunk_size, exception_on_overflow=False)
+                        frames.append(data)
+                    except Exception as e:
+                        logger.warning(f"Read error: {e}")
+                        break
+                break
+            except OSError as e:
+                if getattr(e, "errno", None) == -9992 and attempt == 0:
+                    logger.warning(
+                        "Stream open -9992 (Insufficient memory), retrying after delay…"
+                    )
+                    time.sleep(0.65)
+                    try:
+                        self._init_pyaudio()
+                    except Exception:
+                        pass
+                    continue
+                logger.error(f"Stream error: {e}")
+                self._init_pyaudio()
+                raise
+            except Exception as e:
+                logger.error(f"Stream error: {e}")
+                self._init_pyaudio()
+                raise
+            finally:
+                if stream:
+                    try:
+                        stream.stop_stream()
+                    except Exception:
+                        pass
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
         if not frames:
             raise RuntimeError("No audio captured")
         
@@ -486,6 +535,23 @@ class MusicDatabase:
             self._rebuild_excel()
         self._init_excel()
 
+    def _connect(self):
+        """SQLite с WAL и busy_timeout — меньше блокировок при GUI + фоне."""
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except Exception:
+            pass
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+        except Exception:
+            pass
+        try:
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            pass
+        return conn
+
     def _maybe_vacuum(self):
         """Периодический VACUUM SQLite (раз в N запусков приложения)."""
         try:
@@ -498,7 +564,7 @@ class MusicDatabase:
             with open(_APP_STATE_PATH, "w", encoding="utf-8") as f:
                 json.dump(state, f)
             if n % _VACUUM_EVERY_LAUNCHES == 0:
-                conn = sqlite3.connect(self.db_path)
+                conn = self._connect()
                 conn.execute("VACUUM")
                 conn.close()
                 logger.info("SQLite VACUUM completed (launch count %s)", n)
@@ -507,7 +573,7 @@ class MusicDatabase:
     
     def _init_database(self):
         """Создает таблицу если не существует"""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         
         cursor.execute('''
@@ -680,7 +746,7 @@ class MusicDatabase:
         self._init_database()
         self._init_excel()
         
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         
         dedupe_key = compute_track_dedupe_key(
@@ -723,7 +789,7 @@ class MusicDatabase:
     
     def get_all_tracks(self, limit=100):
         """Получает все распознанные треки"""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         
         cursor.execute('''
@@ -741,7 +807,7 @@ class MusicDatabase:
     
     def get_random_tracks(self, limit=10):
         """Возвращает случайные треки (id, title, artist, ...)"""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         cursor.execute('''
             SELECT id, title, artist, album, spotify_url, soundcloud_url, 
@@ -756,7 +822,7 @@ class MusicDatabase:
 
     def get_track_count(self):
         """Возвращает количество уникальных треков"""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         cursor.execute('SELECT COUNT(*) FROM tracks')
         count = cursor.fetchone()[0]
@@ -769,7 +835,7 @@ class MusicDatabase:
         if not q:
             return self.get_all_tracks(limit=limit)
         needle = q.lower()
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -788,7 +854,7 @@ class MusicDatabase:
 
     def export_csv(self, path):
         """Экспорт всех треков в CSV (UTF-8 с BOM для Excel)."""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -820,7 +886,7 @@ class MusicDatabase:
 
     def export_json(self, path):
         """Экспорт всех треков в JSON."""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
         cursor.execute(
@@ -838,7 +904,7 @@ class MusicDatabase:
 
     def export_m3u(self, path):
         """Плейлист M3U: ссылки на YouTube Music / Monochrome поиск."""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -866,7 +932,7 @@ class MusicDatabase:
 
     def delete_track(self, title, artist):
         """Удаляет трек. Возвращает (ok, snapshot) для отмены."""
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         dk = compute_track_dedupe_key(title, artist)
         cursor.execute(
@@ -905,7 +971,7 @@ class MusicDatabase:
         if not snap:
             return False
         self._init_database()
-        conn = sqlite3.connect(self.db_path)
+        conn = self._connect()
         cursor = conn.cursor()
         try:
             cursor.execute(
@@ -967,7 +1033,7 @@ class MusicDatabase:
                 cell.alignment = header_alignment
             
             # Данные из базы
-            conn = sqlite3.connect(self.db_path)
+            conn = self._connect()
             cursor = conn.cursor()
             cursor.execute('''
                 SELECT id, artist, title, youtube_music_url, monochrome_url, recognized_at
@@ -1015,13 +1081,15 @@ class MusicRecognizer:
     SILENCE_RECOVERY_THRESHOLD = 6
     FINGERPRINT_SIMILARITY_TOL = 0.12
 
-    def __init__(self, callback=None, api_token=None):
+    def __init__(self, callback=None, api_token=None, status_callback=None):
         self.audio_capture = AudioCapture()
         self.database = MusicDatabase()
         self.callback = callback
+        self.status_callback = status_callback
         self.is_running = False
         self._thread = None
         self.api_token = api_token
+        self._http_session = None
         self._last_audio_fingerprint = None
         self.pending_track = None
         self.pending_track_info = None
@@ -1029,6 +1097,7 @@ class MusicRecognizer:
         self.last_audio_level = 0.0
         self.last_non_silent_ts = time.time()
         self.silence_streak = 0
+        self._capture_abort = threading.Event()
         self.reload_settings()
 
     def reload_settings(self):
@@ -1043,6 +1112,40 @@ class MusicRecognizer:
         self.RECOGNITION_INTERVAL = int(self._settings.get("interval", 20))
         self.INTERVAL_SAME_TRACK = int(self._settings.get("interval_same_track", 45))
         self.audd_daily_limit = int(self._settings.get("audd_daily_limit", 100))
+        self.capture_duration_seconds = max(
+            3, min(20, int(self._settings.get("capture_duration_seconds", 6)))
+        )
+
+    def _ensure_http_session(self):
+        """Один Session с пулом и ретраями для AudD (меньше обрывов на сети)."""
+        if self._http_session is not None:
+            return self._http_session
+        from requests.adapters import HTTPAdapter
+        from urllib3.util.retry import Retry
+
+        s = requests.Session()
+        retry = Retry(
+            total=3,
+            connect=3,
+            read=3,
+            backoff_factor=0.4,
+            status_forcelist=(429, 502, 503, 504),
+            allowed_methods=frozenset(["POST", "GET"]),
+        )
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
+        self._http_session = s
+        return s
+
+    def _notify_status(self, message):
+        """Опциональный колбэк фазы (из фона — в GUI маршалить через root.after)."""
+        if not message or not self.status_callback:
+            return
+        try:
+            self.status_callback(message)
+        except Exception:
+            pass
 
     @staticmethod
     def compute_audio_hash(audio_data):
@@ -1163,7 +1266,7 @@ class MusicRecognizer:
         try:
             files = {"file": ("capture.wav", audio_bytes, "audio/wav")}
             data = {"api_token": self.audd_token}
-            r = requests.post(
+            r = self._ensure_http_session().post(
                 "https://api.audd.io/", files=files, data=data, timeout=45
             )
             j = r.json()
@@ -1215,21 +1318,28 @@ class MusicRecognizer:
         return None
 
     def run_health_check(self):
-        """2 с уровня сигнала + 6 с тест распознавания."""
+        """2 с уровня сигнала + фрагмент для теста распознавания."""
         out = {"signal_ok": False, "level_2s": 0.0, "recognize_ok": False}
+        cap_sec = max(6, getattr(self, "capture_duration_seconds", 6))
         try:
-            a2 = self.audio_capture.capture_audio(duration_seconds=2)
+            a2 = self.audio_capture.capture_audio(
+                duration_seconds=2, abort_event=self._capture_abort
+            )
             lv = float(np.abs(a2).mean())
             out["level_2s"] = lv
             out["signal_ok"] = lv >= 0.005
             if not out["signal_ok"]:
                 return out
-            a6 = self.audio_capture.capture_audio(duration_seconds=6)
+            a6 = self.audio_capture.capture_audio(
+                duration_seconds=cap_sec, abort_event=self._capture_abort
+            )
             wb = self.audio_capture.audio_to_wav_bytes(a6)
             t = self.recognize_audio(wb)
             out["recognize_ok"] = t is not None
             if t:
                 out["sample_track"] = f"{t.get('artist')} — {t.get('title')}"
+        except CaptureAborted:
+            out["error"] = "Остановлено"
         except Exception as e:
             out["error"] = str(e)
         return out
@@ -1262,8 +1372,12 @@ class MusicRecognizer:
                     self._interruptible_sleep(5)
                     continue
                 logger.info("Capturing audio...")
-                audio_data = self.audio_capture.capture_audio(duration_seconds=6)
-                
+                self._notify_status("Захват аудио…")
+                audio_data = self.audio_capture.capture_audio(
+                    duration_seconds=self.capture_duration_seconds,
+                    abort_event=self._capture_abort,
+                )
+
                 audio_level = np.abs(audio_data).mean()
                 self.last_audio_level = float(audio_level)
                 logger.info(f"Audio level: {audio_level:.4f}")
@@ -1325,6 +1439,7 @@ class MusicRecognizer:
                 wav_bytes = self.audio_capture.audio_to_wav_bytes(audio_data)
 
                 logger.info("Recognizing...")
+                self._notify_status("Распознавание…")
                 track_info = self.recognize_audio(wav_bytes)
 
                 sleep_next = self.RECOGNITION_INTERVAL
@@ -1358,7 +1473,13 @@ class MusicRecognizer:
                                 track_info["artist"],
                                 track_info["title"],
                             )
-                            try_lastfm_scrobble(track_info, self._settings)
+                            threading.Thread(
+                                target=lambda: try_lastfm_scrobble(
+                                    track_info, self._settings
+                                ),
+                                daemon=True,
+                                name="lastfm-scrobble",
+                            ).start()
                         else:
                             logger.info(
                                 f"Already in DB: {track_info['artist']} - {track_info['title']}"
@@ -1390,7 +1511,10 @@ class MusicRecognizer:
                     self.pending_track_info = None
 
                 self._interruptible_sleep(sleep_next)
-                
+
+            except CaptureAborted:
+                logger.info("Capture aborted (stop)")
+                break
             except Exception as e:
                 logger.error(f"Loop error: {e}", exc_info=True)
                 self._interruptible_sleep(5)
@@ -1400,6 +1524,7 @@ class MusicRecognizer:
         if self.is_running:
             return
         
+        self._capture_abort.clear()
         self.is_running = True
         self._thread = threading.Thread(target=self._recognition_loop, daemon=True)
         self._thread.start()
@@ -1414,15 +1539,24 @@ class MusicRecognizer:
     def stop(self):
         """Останавливает распознавание"""
         self.is_running = False
+        self._capture_abort.set()
         if self._thread:
             self._thread.join(timeout=8)
+        self._capture_abort.clear()
         logger.info("Music Recognizer stopped")
     
     def recognize_once(self):
         """Однократное распознавание"""
         logger.info("recognize_once: Capturing audio...")
-        audio_data = self.audio_capture.capture_audio(duration_seconds=6)
-        
+        try:
+            audio_data = self.audio_capture.capture_audio(
+                duration_seconds=self.capture_duration_seconds,
+                abort_event=self._capture_abort,
+            )
+        except CaptureAborted:
+            logger.info("recognize_once: capture aborted")
+            return None
+
         audio_level = np.abs(audio_data).mean()
         logger.info(f"recognize_once: Audio level = {audio_level:.4f}")
         
@@ -1445,6 +1579,12 @@ class MusicRecognizer:
         """Закрывает ресурсы"""
         self.stop()
         self.audio_capture.close()
+        if self._http_session is not None:
+            try:
+                self._http_session.close()
+            except Exception:
+                pass
+            self._http_session = None
 
 
 def main():

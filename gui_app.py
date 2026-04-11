@@ -15,11 +15,19 @@ import sys
 import json
 import atexit
 import ctypes
+import hashlib
 from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from music_recognizer import MusicRecognizer, compute_track_dedupe_key, try_lastfm_scrobble
+from music_recognizer import (
+    MusicRecognizer,
+    compute_track_dedupe_key,
+    try_lastfm_scrobble,
+    ensure_settings_file_exists,
+)
+
+ensure_settings_file_exists()
 
 _gui_mutex_handle = None
 
@@ -346,16 +354,34 @@ class TrackCard(tk.Frame):
             )
 
     def _load_cover_thumbnail(self, parent, url):
+        base = os.path.dirname(os.path.abspath(__file__))
+        cache_dir = os.path.join(base, ".cover_cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        cache_key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:40]
+        cache_path = os.path.join(cache_dir, cache_key + ".bin")
+
         def _job():
             try:
                 import io
                 from PIL import Image, ImageDraw, ImageTk
 
-                r = requests.get(
-                    url, timeout=12, headers={"User-Agent": "MusicRecognizer/1"}
-                )
-                r.raise_for_status()
-                im = Image.open(io.BytesIO(r.content)).convert("RGB")
+                raw = None
+                if os.path.isfile(cache_path):
+                    with open(cache_path, "rb") as f:
+                        raw = f.read()
+                if raw is None:
+                    r = requests.get(
+                        url, timeout=12, headers={"User-Agent": "MusicRecognizer/1"}
+                    )
+                    r.raise_for_status()
+                    raw = r.content
+                    try:
+                        with open(cache_path, "wb") as f:
+                            f.write(raw)
+                    except OSError:
+                        pass
+
+                im = Image.open(io.BytesIO(raw)).convert("RGB")
                 size = 72
                 im = im.resize((size, size), Image.Resampling.LANCZOS)
                 mask = Image.new("L", (size, size), 0)
@@ -422,7 +448,10 @@ class MusicRecognizerApp:
         self.root.resizable(True, True)
         theme_setup_fonts(self.root)
 
-        self.recognizer = MusicRecognizer(callback=self._on_track_recognized)
+        self.recognizer = MusicRecognizer(
+            callback=self._on_track_recognized,
+            status_callback=self._on_recognizer_status,
+        )
         self.track_cards = []
         self.last_track_id = None
         self._last_deleted_snapshot = None
@@ -459,6 +488,7 @@ class MusicRecognizerApp:
         self._sync_tray_state()
         self._load_tracks_from_db(limit=50)
         self._ui_queue = []
+        self._ui_idle_pending = False
         self._check_ui_queue()
         self._poll_db_updates()
 
@@ -492,6 +522,20 @@ class MusicRecognizerApp:
                 text="Слушаю… (запущено из трея)",
                 fg=Theme.BRAND,
             )
+
+    def _on_recognizer_status(self, msg):
+        """Фазы цикла из фонового потока — только через главный поток Tk."""
+        self.root.after(0, lambda m=msg: self._apply_status_hint(m))
+
+    def _apply_status_hint(self, msg):
+        if not getattr(self.recognizer, "is_running", False):
+            return
+        if not self._load_setting("ui_status_hints", True):
+            return
+        try:
+            self.status_label.configure(text=msg, fg=Theme.ACCENT_YELLOW)
+        except tk.TclError:
+            pass
 
     def _track_row_to_info(self, row):
         """Преобразует row из БД в dict для карточки."""
@@ -619,7 +663,7 @@ class MusicRecognizerApp:
         except Exception:
             pass
         finally:
-            self.root.after(3000, self._poll_db_updates)
+            self.root.after(1000, self._poll_db_updates)
     
     def _create_ui(self):
         """Интерфейс: «студийная» сетка, бирюзовый сигнал, группы действий."""
@@ -1009,7 +1053,8 @@ class MusicRecognizerApp:
         self.canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        # Глобальный bind, но только если курсор над списком (не над комбобоксом и т.д.).
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
 
         self._update_count()
 
@@ -1045,7 +1090,26 @@ class MusicRecognizerApp:
         )
 
     def _on_mousewheel(self, event):
+        if not self._wheel_over_track_list(event.widget):
+            return
         self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _wheel_over_track_list(self, widget):
+        """True, если курсор над списком треков (включая карточки), а не над комбобоксом и т.п."""
+        targets = []
+        for name in ("canvas", "tracks_container", "tracks_frame", "_empty_placeholder"):
+            w = getattr(self, name, None)
+            if w is not None:
+                targets.append(w)
+        w = widget
+        try:
+            while w is not None:
+                if w in targets:
+                    return True
+                w = w.master
+        except Exception:
+            return False
+        return False
     
     def _toggle_recognition(self):
         if not self.recognizer.is_running and self._is_external_tray_running():
@@ -1099,19 +1163,24 @@ class MusicRecognizerApp:
     
     def _recognize_once(self):
         self.status_label.configure(text="Захват фрагмента…", fg=Theme.ACCENT_YELLOW)
-        self.root.update()
-        
+        # Не вызывать root.update() — реентерабельность Tk и ложные зависания.
+
         def do_recognize():
             result = self.recognizer.recognize_once()
-            if result:
-                is_new, track_id = self.recognizer.database.add_track(result)
-                if is_new:
-                    self.recognizer.reload_settings()
-                    try_lastfm_scrobble(result, self.recognizer._settings)
-                self._ui_queue.append(('add_track', result, is_new, track_id))
-            else:
-                self._ui_queue.append(("status", "Не распознано", Theme.ACCENT_RED))
-        
+
+            def _apply_on_main():
+                if result:
+                    is_new, track_id = self.recognizer.database.add_track(result)
+                    if is_new:
+                        self.recognizer.reload_settings()
+                        try_lastfm_scrobble(result, self.recognizer._settings)
+                    self._ui_queue.append(("add_track", result, is_new, track_id, False))
+                else:
+                    self._ui_queue.append(("status", "Не распознано", Theme.ACCENT_RED))
+                self._request_ui_flush()
+
+            self.root.after(0, _apply_on_main)
+
         threading.Thread(target=do_recognize, daemon=True).start()
     
     def _open_excel(self):
@@ -1165,7 +1234,6 @@ class MusicRecognizerApp:
 
     def _run_health_check(self):
         self.status_label.configure(text="Проверка захвата…", fg=Theme.ACCENT_YELLOW)
-        self.root.update()
 
         def _job():
             try:
@@ -1732,21 +1800,40 @@ class MusicRecognizerApp:
             pass
     
     def _on_track_recognized(self, track_info, is_new, is_pending=False, clear_pending=False, track_id=None, **kwargs):
-        if clear_pending:
-            # Убираем pending из UI
-            self._ui_queue.append(('clear_pending',))
+        """Вызывается из потока распознавания — только постановка в очередь в главном потоке Tk."""
+
+        def _enqueue_on_main():
+            if clear_pending:
+                self._ui_queue.append(("clear_pending",))
+                self._request_ui_flush()
+                return
+            # Дубликат в БД — не обновляем статус и не дергаем очередь (карточка всё равно не создаётся)
+            if not is_new and not is_pending:
+                return
+            # track_id приходит из recognition loop (реальный id строки, не COUNT)
+            self._ui_queue.append(
+                ("add_track", track_info, is_new, track_id if is_new else None, is_pending)
+            )
+            self._request_ui_flush()
+
+        self.root.after(0, _enqueue_on_main)
+
+    def _request_ui_flush(self):
+        """Слив очереди на ближайшем idle — без ожидания тика 100 ms (меньше «по одному кадру»)."""
+        if self._ui_idle_pending:
             return
-        # Дубликат в БД — не обновляем статус и не дергаем очередь (карточка всё равно не создаётся)
-        if not is_new and not is_pending:
-            return
-        # track_id приходит из recognition loop (реальный id строки, не COUNT)
-        self._ui_queue.append(('add_track', track_info, is_new, track_id if is_new else None, is_pending))
-    
-    def _check_ui_queue(self):
+        self._ui_idle_pending = True
+        self.root.after_idle(self._flush_ui_queue)
+
+    def _flush_ui_queue(self):
+        self._ui_idle_pending = False
+        self._process_ui_queue_items()
+
+    def _process_ui_queue_items(self):
         while self._ui_queue:
             item = self._ui_queue.pop(0)
-            
-            if item[0] == 'add_track':
+
+            if item[0] == "add_track":
                 track_info, is_new, track_id, is_pending = item[1], item[2], item[3], item[4]
                 self._add_track_card(track_info, is_new, track_id, is_pending)
                 t = track_info.get("title", "")[:28]
@@ -1764,12 +1851,11 @@ class MusicRecognizerApp:
                 else:
                     color = Theme.TEXT_SECONDARY
                 self.status_label.configure(text=status, fg=color)
-            
-            elif item[0] == 'status':
+
+            elif item[0] == "status":
                 self.status_label.configure(text=item[1], fg=item[2])
-            
-            elif item[0] == 'clear_pending':
-                # Убираем pending карточку
+
+            elif item[0] == "clear_pending":
                 for card in self.track_cards[:]:
                     if card.is_pending:
                         self.track_cards.remove(card)
@@ -1778,7 +1864,9 @@ class MusicRecognizerApp:
                 self.status_label.configure(
                     text="Не подтверждено", fg=Theme.TEXT_SECONDARY
                 )
-        
+
+    def _check_ui_queue(self):
+        self._process_ui_queue_items()
         self.root.after(100, self._check_ui_queue)
     
     def _add_track_card(self, track_info, is_new=True, track_id=None, is_pending=False, force_display=False):

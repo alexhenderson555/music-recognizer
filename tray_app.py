@@ -57,7 +57,10 @@ from music_recognizer import (
     AudioCapture,
     compute_track_dedupe_key,
     try_lastfm_scrobble,
+    ensure_settings_file_exists,
 )
+
+ensure_settings_file_exists()
 
 RUNTIME_STATE_FILE = os.path.join(os.path.dirname(__file__), "runtime_state.json")
 logger = logging.getLogger(__name__)

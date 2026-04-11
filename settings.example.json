@@ -1,6 +1,8 @@
 {
   "interval": 20,
   "interval_same_track": 45,
+  "capture_duration_seconds": 6,
+  "ui_status_hints": true,
   "start_minimized": true,
   "loopback_device": null,
   "audd_token": "",
